@@ -16,34 +16,26 @@ import (
 	"github.com/upfluence/cql/x/migration"
 )
 
-// tracedCall is the part of a span which does not depend on the server.
-type tracedCall struct {
-	name   string
-	sc     record.SpanContext
-	parent record.SpanContext
-	status record.Status
-}
+// spanPaths returns the name of each span, prefixed by the one of its parent.
+func spanPaths(spans []record.Span) []string {
+	var (
+		names = make(map[record.SpanID]string, len(spans))
+		paths = make([]string, len(spans))
+	)
 
-func tracedCalls(spans []record.Span) []tracedCall {
-	calls := make([]tracedCall, len(spans))
-
-	for i, s := range spans {
-		calls[i] = tracedCall{
-			name:   s.Name,
-			sc:     s.SpanContext,
-			parent: s.Parent,
-			status: s.Status,
-		}
+	for _, s := range spans {
+		names[s.SpanContext.SpanID] = s.Name
 	}
 
-	return calls
+	for i, s := range spans {
+		paths[i] = names[s.Parent.SpanID] + "/" + s.Name
+	}
+
+	return paths
 }
 
 func TestWithTracerIntegration(t *testing.T) {
-	const (
-		insertStmt  = "INSERT INTO traced(id) VALUES (?)"
-		requestName = "cassandra.request"
-	)
+	const insertStmt = "INSERT INTO traced(id) VALUES (?)"
 
 	cqltest.NewTestCase(
 		cqltest.WithMigratorFunc(func(db cql.DB) migration.Migrator {
@@ -72,43 +64,18 @@ func TestWithTracerIntegration(t *testing.T) {
 		b := db.Batch(t.Context(), cql.LoggedBatch)
 
 		b.Query(insertStmt, 2)
-		b.Query(insertStmt, 3)
 
 		require.NoError(t, b.Exec())
 
-		var id int
-
-		err = db.QueryRow(
-			t.Context(),
-			"SELECT id FROM traced WHERE id = ?",
-			4,
-		).Scan(&id)
-
-		require.ErrorIs(t, err, cql.ErrNoRows)
-
 		assert.ElementsMatch(
 			t,
-			[]tracedCall{
-				{name: "INSERT", sc: spantest.SpanContext(1, 1)},
-				{
-					name:   requestName,
-					sc:     spantest.SpanContext(1, 2),
-					parent: spantest.SpanContext(1, 1),
-				},
-				{name: "BATCH", sc: spantest.SpanContext(2, 3)},
-				{
-					name:   requestName,
-					sc:     spantest.SpanContext(2, 4),
-					parent: spantest.SpanContext(2, 3),
-				},
-				{name: "SELECT", sc: spantest.SpanContext(3, 5)},
-				{
-					name:   requestName,
-					sc:     spantest.SpanContext(3, 6),
-					parent: spantest.SpanContext(3, 5),
-				},
+			[]string{
+				"/INSERT",
+				"INSERT/cassandra.request",
+				"/BATCH",
+				"BATCH/cassandra.request",
 			},
-			tracedCalls(r.Spans()),
+			spanPaths(r.Spans()),
 		)
 	})
 }

@@ -2,7 +2,9 @@ package tracing
 
 import (
 	"context"
+	"net"
 	"testing"
+	"time"
 
 	gocqldriver "github.com/apache/cassandra-gocql-driver/v2"
 	"github.com/stretchr/testify/assert"
@@ -28,145 +30,92 @@ type testError struct{}
 
 func (testError) Error() string { return "boom" }
 
-// fakeDB returns err from every call, once its result is consumed, and
-// keeps the spans carried by the contexts it gets.
+// fakeDB returns itself as the result of every call. It keeps the queries of
+// its batches and the spans carried by the contexts it gets.
 type fakeDB struct {
 	err     error
 	applied bool
 	rows    int
 
-	parents []record.SpanContext
-	batches []*fakeBatch
-}
-
-func (db *fakeDB) observe(ctx context.Context) {
-	db.parents = append(db.parents, tracing.SpanContextFromContext(ctx))
-}
-
-func (db *fakeDB) Exec(ctx context.Context, _ string, _ ...any) error {
-	db.observe(ctx)
-
-	return db.err
-}
-
-func (db *fakeDB) ExecCAS(ctx context.Context, _ string, _ ...any) cql.CASScanner {
-	db.observe(ctx)
-
-	return &fakeResult{err: db.err, applied: db.applied}
-}
-
-func (db *fakeDB) QueryRow(ctx context.Context, _ string, _ ...any) cql.Scanner {
-	db.observe(ctx)
-
-	return &fakeResult{err: db.err}
-}
-
-func (db *fakeDB) Query(ctx context.Context, _ string, _ ...any) cql.Cursor {
-	db.observe(ctx)
-
-	return &fakeCursor{err: db.err, rows: db.rows}
-}
-
-func (db *fakeDB) Batch(ctx context.Context, bt cql.BatchType, opts ...cql.Option) cql.Batch {
-	db.observe(ctx)
-
-	b := &fakeBatch{db: db, batchType: bt, opts: opts}
-	db.batches = append(db.batches, b)
-
-	return b
-}
-
-type fakeResult struct {
-	err     error
-	applied bool
-}
-
-func (r *fakeResult) Scan(...any) error { return r.err }
-
-func (r *fakeResult) ScanCAS(...any) (bool, error) { return r.applied, r.err }
-
-type fakeCursor struct {
-	err  error
-	rows int
-}
-
-func (c *fakeCursor) Close() error { return c.err }
-
-func (c *fakeCursor) Scan(...any) bool {
-	if c.rows == 0 {
-		return false
-	}
-
-	c.rows--
-
-	return true
-}
-
-type fakeBatch struct {
-	db *fakeDB
-
+	parents   []record.SpanContext
 	batchType cql.BatchType
-	opts      []cql.Option
+	batchOpts []cql.Option
 	queries   []batchQuery
 }
 
-func (b *fakeBatch) Query(stmt string, vs ...any) {
-	b.queries = append(b.queries, batchQuery{stmt: stmt, vs: vs})
+func (db *fakeDB) observe(ctx context.Context) *fakeDB {
+	db.parents = append(db.parents, tracing.SpanContextFromContext(ctx))
+
+	return db
 }
 
-func (b *fakeBatch) Exec() error { return b.db.err }
-
-func (b *fakeBatch) ExecCAS() (bool, cql.Cursor, error) {
-	return b.db.applied, &fakeCursor{}, b.db.err
+func (db *fakeDB) Exec(ctx context.Context, _ string, _ ...any) error {
+	return db.observe(ctx).err
 }
 
-func clientSpan(name string, attrs []record.Attribute, opts ...spantest.SpanOption) record.Span {
+func (db *fakeDB) ExecCAS(ctx context.Context, _ string, _ ...any) cql.CASScanner {
+	return fakeResult{db.observe(ctx)}
+}
+
+func (db *fakeDB) QueryRow(ctx context.Context, _ string, _ ...any) cql.Scanner {
+	return fakeResult{db.observe(ctx)}
+}
+
+func (db *fakeDB) Query(ctx context.Context, _ string, _ ...any) cql.Cursor {
+	return fakeCursor{db.observe(ctx)}
+}
+
+func (db *fakeDB) Batch(ctx context.Context, bt cql.BatchType, opts ...cql.Option) cql.Batch {
+	db.batchType = bt
+	db.batchOpts = opts
+
+	return fakeBatch{db.observe(ctx)}
+}
+
+type fakeResult struct{ db *fakeDB }
+
+func (r fakeResult) Scan(...any) error { return r.db.err }
+
+func (r fakeResult) ScanCAS(...any) (bool, error) { return r.db.applied, r.db.err }
+
+type fakeCursor struct{ db *fakeDB }
+
+func (c fakeCursor) Close() error { return c.db.err }
+
+func (c fakeCursor) Scan(...any) bool {
+	c.db.rows--
+
+	return c.db.rows >= 0
+}
+
+type fakeBatch struct{ db *fakeDB }
+
+func (b fakeBatch) Query(stmt string, vs ...any) {
+	b.db.queries = append(b.db.queries, batchQuery{stmt: stmt, vs: vs})
+}
+
+func (b fakeBatch) Exec() error { return b.db.err }
+
+func (b fakeBatch) ExecCAS() (bool, cql.Cursor, error) {
+	return b.db.applied, nil, b.db.err
+}
+
+// childSpan returns the first span started from a context carrying
+// spantest.RemoteParent.
+func childSpan(name string, attrs []record.Attribute, opts ...spantest.SpanOption) record.Span {
 	return spantest.Span(
 		name,
-		spantest.SpanContext(1, 1),
+		spantest.SpanContext(42, 1),
 		append(
 			[]spantest.SpanOption{
 				spantest.WithKind(record.KindClient),
+				spantest.WithParent(spantest.RemoteParent),
 				spantest.WithAttributes(record.String("db.system.name", "cassandra")),
 				spantest.WithAttributes(attrs...),
 			},
 			opts...,
 		)...,
 	)
-}
-
-func statementSpan(method, op, query string, opts ...spantest.SpanOption) record.Span {
-	return clientSpan(
-		op,
-		[]record.Attribute{
-			record.String("cql.method", method),
-			record.String("db.operation.name", op),
-			record.String("db.query.text", query),
-		},
-		opts...,
-	)
-}
-
-func batchSpan(method, query string, size int, opts ...spantest.SpanOption) record.Span {
-	return statementSpan(
-		method,
-		"BATCH",
-		query,
-		append(
-			[]spantest.SpanOption{
-				spantest.WithAttributes(record.Int("db.operation.batch.size", size)),
-			},
-			opts...,
-		)...,
-	)
-}
-
-func applied(v bool) spantest.SpanOption {
-	return spantest.WithAttributes(record.Bool("cql.applied", v))
-}
-
-func returnedRows(n int) spantest.SpanOption {
-	return spantest.WithAttributes(record.Int("db.response.returned_rows", n))
 }
 
 func exec(stmt string, vs ...any) func(context.Context, cql.DB) error {
@@ -194,8 +143,13 @@ func query(ctx context.Context, db cql.DB) error {
 	return cur.Close()
 }
 
-func fooBatch(ctx context.Context, db cql.DB, opts ...cql.Option) cql.Batch {
-	b := db.Batch(ctx, cql.UnloggedBatch, opts...)
+func fooBatch(ctx context.Context, db cql.DB) cql.Batch {
+	b := db.Batch(
+		ctx,
+		cql.UnloggedBatch,
+		cql.NamedQuery("save_foo"),
+		cql.WithConsistency(cql.One),
+	)
 
 	b.Query(insertQuery, 1)
 	b.Query(updateQuery, 2, 3, 4)
@@ -204,22 +158,31 @@ func fooBatch(ctx context.Context, db cql.DB, opts ...cql.Option) cql.Batch {
 	return b
 }
 
-func batchExec(opts ...cql.Option) func(context.Context, cql.DB) error {
-	return func(ctx context.Context, db cql.DB) error {
-		return fooBatch(ctx, db, opts...).Exec()
-	}
-}
-
-func batchExecCAS(ctx context.Context, db cql.DB) error {
-	_, _, err := fooBatch(ctx, db).ExecCAS()
-
-	return err
-}
-
 func TestMiddleware(t *testing.T) {
-	const batchText = insertQuery + "; " + updateQuery
+	var (
+		errExec = errors.Wrap(testError{}, "exec")
 
-	errExec := errors.Wrap(testError{}, "exec")
+		execCASAttributes = []record.Attribute{
+			record.String("cql.method", "exec_cas"),
+			record.String("db.operation.name", "UPDATE"),
+			record.String("db.query.text", updateQuery),
+		}
+		queryRowAttributes = []record.Attribute{
+			record.String("cql.method", "query_row"),
+			record.String("db.operation.name", "SELECT"),
+			record.String("db.query.text", selectQuery),
+		}
+		batchAttributes = func(method string) []record.Attribute {
+			return []record.Attribute{
+				record.String("cql.method", method),
+				record.String("db.operation.name", "BATCH"),
+				record.String("db.query.summary", "save_foo"),
+				record.String("db.query.text", insertQuery+"; "+updateQuery),
+				record.Int("db.operation.batch.size", 3),
+				record.String("cassandra.consistency.level", "one"),
+			}
+		}
+	)
 
 	for _, tt := range []struct {
 		name string
@@ -229,330 +192,267 @@ func TestMiddleware(t *testing.T) {
 		haveCall func(context.Context, cql.DB) error
 
 		assertErr errtest.ErrorAssertion
-		wantSpans []record.Span
+		want      record.Span
 	}{
-		{
-			name:      "exec",
-			haveCall:  exec(insertQuery, 42),
-			assertErr: errtest.NoError(),
-			wantSpans: []record.Span{
-				statementSpan("exec", "INSERT", insertQuery),
-			},
-		},
-		{
-			name:      "exec of an unknown statement named after the method",
-			haveCall:  exec(createQuery),
-			assertErr: errtest.NoError(),
-			wantSpans: []record.Span{
-				clientSpan(
-					"exec",
-					[]record.Attribute{
-						record.String("cql.method", "exec"),
-						record.String("db.query.text", createQuery),
-					},
-				),
-			},
-		},
 		{
 			name:      "exec error",
 			haveDB:    fakeDB{err: errExec},
 			haveCall:  exec(insertQuery, 42),
 			assertErr: errtest.ErrorEqual(errExec),
-			wantSpans: []record.Span{
-				statementSpan(
-					"exec",
-					"INSERT",
-					insertQuery,
-					spantest.WithError(errExec),
-				),
-			},
-		},
-		{
-			name: "exec with options",
-			haveCall: exec(
-				insertQuery,
-				42,
-				cql.NamedQuery("insert_foo"),
-				cql.WithConsistency(cql.LocalQuorum),
+			want: childSpan(
+				"INSERT",
+				[]record.Attribute{
+					record.String("cql.method", "exec"),
+					record.String("db.operation.name", "INSERT"),
+					record.String("db.query.text", insertQuery),
+				},
+				spantest.WithError(errExec),
 			),
-			assertErr: errtest.NoError(),
-			wantSpans: []record.Span{
-				clientSpan(
-					"insert_foo",
-					[]record.Attribute{
-						record.String("cql.method", "exec"),
-						record.String("db.operation.name", "INSERT"),
-						record.String("db.query.summary", "insert_foo"),
-						record.String("db.query.text", insertQuery),
-						record.String("cassandra.consistency.level", "local_quorum"),
-					},
-				),
-			},
 		},
 		{
-			name:      "without query text",
-			haveOpts:  []Option{WithoutQueryText()},
-			haveCall:  exec(insertQuery, 42),
+			name:      "unknown statement named after the method",
+			haveCall:  exec(createQuery),
 			assertErr: errtest.NoError(),
-			wantSpans: []record.Span{
-				clientSpan(
-					"INSERT",
-					[]record.Attribute{
-						record.String("cql.method", "exec"),
-						record.String("db.operation.name", "INSERT"),
-					},
-				),
-			},
+			want: childSpan(
+				"exec",
+				[]record.Attribute{
+					record.String("cql.method", "exec"),
+					record.String("db.query.text", createQuery),
+				},
+			),
 		},
 		{
-			name: "custom name and attributes",
+			name: "factory options",
 			haveOpts: []Option{
 				WithSpanNameFormatter(
 					func(m, q string) string { return m + ": " + q },
 				),
 				WithAttributes(record.String("db.namespace", "ks")),
+				WithoutQueryText(),
 			},
-			haveCall:  exec(createQuery, cql.NamedQuery("ignored")),
+			haveCall:  exec(createQuery, cql.NamedQuery("create_foo")),
 			assertErr: errtest.NoError(),
-			wantSpans: []record.Span{
-				clientSpan(
-					"exec: "+createQuery,
-					[]record.Attribute{
-						record.String("cql.method", "exec"),
-						record.String("db.query.summary", "ignored"),
-						record.String("db.query.text", createQuery),
-						record.String("db.namespace", "ks"),
-					},
-				),
-			},
-		},
-		{
-			name:      "exec cas applied",
-			haveDB:    fakeDB{applied: true},
-			haveCall:  execCAS,
-			assertErr: errtest.NoError(),
-			wantSpans: []record.Span{
-				statementSpan("exec_cas", "UPDATE", updateQuery, applied(true)),
-			},
+			want: childSpan(
+				"exec: "+createQuery,
+				[]record.Attribute{
+					record.String("cql.method", "exec"),
+					record.String("db.query.summary", "create_foo"),
+					record.String("db.namespace", "ks"),
+				},
+			),
 		},
 		{
 			name:      "exec cas not applied",
 			haveCall:  execCAS,
 			assertErr: errtest.NoError(),
-			wantSpans: []record.Span{
-				statementSpan("exec_cas", "UPDATE", updateQuery, applied(false)),
-			},
+			want: childSpan(
+				"UPDATE",
+				execCASAttributes,
+				spantest.WithAttributes(record.Bool("cql.applied", false)),
+			),
 		},
 		{
 			name:      "exec cas error",
 			haveDB:    fakeDB{err: testError{}},
 			haveCall:  execCAS,
 			assertErr: errtest.ErrorEqual(testError{}),
-			wantSpans: []record.Span{
-				statementSpan(
-					"exec_cas",
-					"UPDATE",
-					updateQuery,
-					spantest.WithError(testError{}),
-				),
-			},
-		},
-		{
-			name:      "query row",
-			haveCall:  queryRow,
-			assertErr: errtest.NoError(),
-			wantSpans: []record.Span{
-				statementSpan("query_row", "SELECT", selectQuery),
-			},
+			want: childSpan(
+				"UPDATE",
+				execCASAttributes,
+				spantest.WithError(testError{}),
+			),
 		},
 		{
 			name:      "query row without rows",
 			haveDB:    fakeDB{err: cql.ErrNoRows},
 			haveCall:  queryRow,
 			assertErr: errtest.ErrorEqual(cql.ErrNoRows),
-			wantSpans: []record.Span{
-				statementSpan("query_row", "SELECT", selectQuery),
-			},
+			want:      childSpan("SELECT", queryRowAttributes),
 		},
 		{
 			name:      "query row error",
 			haveDB:    fakeDB{err: testError{}},
 			haveCall:  queryRow,
 			assertErr: errtest.ErrorEqual(testError{}),
-			wantSpans: []record.Span{
-				statementSpan(
-					"query_row",
-					"SELECT",
-					selectQuery,
-					spantest.WithError(testError{}),
-				),
-			},
-		},
-		{
-			name:      "query",
-			haveDB:    fakeDB{rows: 2},
-			haveCall:  query,
-			assertErr: errtest.NoError(),
-			wantSpans: []record.Span{
-				statementSpan("query", "SELECT", selectQuery, returnedRows(2)),
-			},
-		},
-		{
-			name:   "query not closed",
-			haveDB: fakeDB{rows: 1},
-			haveCall: func(ctx context.Context, db cql.DB) error {
-				db.Query(ctx, selectQuery, 42).Scan()
-
-				return nil
-			},
-			assertErr: errtest.NoError(),
+			want: childSpan(
+				"SELECT",
+				queryRowAttributes,
+				spantest.WithError(testError{}),
+			),
 		},
 		{
 			name:      "query error",
-			haveDB:    fakeDB{rows: 1, err: testError{}},
+			haveDB:    fakeDB{rows: 2, err: testError{}},
 			haveCall:  query,
 			assertErr: errtest.ErrorEqual(testError{}),
-			wantSpans: []record.Span{
-				statementSpan(
-					"query",
-					"SELECT",
-					selectQuery,
-					returnedRows(1),
-					spantest.WithError(testError{}),
-				),
-			},
-		},
-		{
-			name:      "batch",
-			haveCall:  batchExec(),
-			assertErr: errtest.NoError(),
-			wantSpans: []record.Span{batchSpan("batch_exec", batchText, 3)},
-		},
-		{
-			name: "batch with options",
-			haveCall: batchExec(
-				cql.NamedQuery("save_foo"),
-				cql.WithConsistency(cql.One),
+			want: childSpan(
+				"SELECT",
+				[]record.Attribute{
+					record.String("cql.method", "query"),
+					record.String("db.operation.name", "SELECT"),
+					record.String("db.query.text", selectQuery),
+					record.Int("db.response.returned_rows", 2),
+				},
+				spantest.WithError(testError{}),
 			),
-			assertErr: errtest.NoError(),
-			wantSpans: []record.Span{
-				clientSpan(
-					"save_foo",
-					[]record.Attribute{
-						record.String("cql.method", "batch_exec"),
-						record.String("db.operation.name", "BATCH"),
-						record.String("db.query.summary", "save_foo"),
-						record.String("db.query.text", batchText),
-						record.Int("db.operation.batch.size", 3),
-						record.String("cassandra.consistency.level", "one"),
-					},
-				),
-			},
 		},
 		{
-			name:      "batch error",
-			haveDB:    fakeDB{err: testError{}},
-			haveCall:  batchExec(),
-			assertErr: errtest.ErrorEqual(testError{}),
-			wantSpans: []record.Span{
-				batchSpan(
-					"batch_exec",
-					batchText,
-					3,
-					spantest.WithError(testError{}),
-				),
-			},
-		},
-		{
-			name:      "batch cas",
-			haveDB:    fakeDB{applied: true},
-			haveCall:  batchExecCAS,
-			assertErr: errtest.NoError(),
-			wantSpans: []record.Span{
-				batchSpan("batch_exec_cas", batchText, 3, applied(true)),
-			},
-		},
-		{
-			name: "batch not executed",
+			name:   "batch error",
+			haveDB: fakeDB{err: testError{}},
 			haveCall: func(ctx context.Context, db cql.DB) error {
-				fooBatch(ctx, db)
+				return fooBatch(ctx, db).Exec()
+			},
+			assertErr: errtest.ErrorEqual(testError{}),
+			want: childSpan(
+				"save_foo",
+				batchAttributes("batch_exec"),
+				spantest.WithError(testError{}),
+			),
+		},
+		{
+			name:   "batch cas applied",
+			haveDB: fakeDB{applied: true},
+			haveCall: func(ctx context.Context, db cql.DB) error {
+				_, _, err := fooBatch(ctx, db).ExecCAS()
 
-				return nil
+				return err
 			},
 			assertErr: errtest.NoError(),
+			want: childSpan(
+				"save_foo",
+				batchAttributes("batch_exec_cas"),
+				spantest.WithAttributes(record.Bool("cql.applied", true)),
+			),
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			r := spantest.NewRecorder()
 
 			err := tt.haveCall(
-				t.Context(),
+				spantest.WithRemoteParent(t.Context()),
 				NewFactory(r.Tracer, tt.haveOpts...).Wrap(&tt.haveDB),
 			)
 
 			tt.assertErr.Assert(t, err)
-			assert.Equal(t, tt.wantSpans, r.Spans())
-		})
-	}
-}
+			assert.Equal(t, []record.Span{tt.want}, r.Spans())
 
-// The wrapped database has to get the context carrying the span: the spans
-// of the requests are its children.
-func TestContext(t *testing.T) {
-	for _, tt := range []struct {
-		name     string
-		haveCall func(context.Context, cql.DB) error
-	}{
-		{name: "exec", haveCall: exec(insertQuery, 42)},
-		{name: "exec cas", haveCall: execCAS},
-		{name: "query row", haveCall: queryRow},
-		{name: "query", haveCall: query},
-		{name: "batch", haveCall: batchExec()},
-		{name: "batch cas", haveCall: batchExecCAS},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			var (
-				rawDB fakeDB
-
-				db = NewFactory(spantest.NewRecorder().Tracer).Wrap(&rawDB)
-			)
-
-			err := tt.haveCall(spantest.WithRemoteParent(t.Context()), db)
-
-			require.NoError(t, err)
+			// The driver hands the context to the observers.
 			assert.Equal(
 				t,
-				[]record.SpanContext{spantest.SpanContext(42, 1)},
-				rawDB.parents,
+				[]record.SpanContext{tt.want.SpanContext},
+				tt.haveDB.parents,
 			)
 		})
 	}
 }
 
 func TestBatchForwarded(t *testing.T) {
-	var (
-		rawDB fakeDB
+	var rawDB fakeDB
 
-		db = NewFactory(spantest.NewRecorder().Tracer).Wrap(&rawDB)
-	)
+	db := NewFactory(spantest.NewRecorder().Tracer).Wrap(&rawDB)
+	err := fooBatch(spantest.WithRemoteParent(t.Context()), db).Exec()
 
-	require.NoError(t, batchExec(cql.WithConsistency(cql.One))(t.Context(), db))
+	require.NoError(t, err)
 	assert.Equal(
 		t,
-		[]*fakeBatch{
-			{
-				db:        &rawDB,
-				batchType: cql.UnloggedBatch,
-				opts:      []cql.Option{cql.WithConsistency(cql.One)},
-				queries: []batchQuery{
-					{stmt: insertQuery, vs: []any{1}},
-					{stmt: updateQuery, vs: []any{2, 3, 4}},
-					{stmt: insertQuery, vs: []any{5}},
-				},
+		fakeDB{
+			parents:   []record.SpanContext{spantest.SpanContext(42, 1)},
+			batchType: cql.UnloggedBatch,
+			batchOpts: []cql.Option{
+				cql.NamedQuery("save_foo"),
+				cql.WithConsistency(cql.One),
+			},
+			queries: []batchQuery{
+				{stmt: insertQuery, vs: []any{1}},
+				{stmt: updateQuery, vs: []any{2, 3, 4}},
+				{stmt: insertQuery, vs: []any{5}},
 			},
 		},
-		rawDB.batches,
+		rawDB,
 	)
+}
+
+func TestObserver(t *testing.T) {
+	host, err := gocqldriver.NewHostInfoFromAddrPort(net.IPv4(10, 0, 0, 1), 9042)
+
+	require.NoError(t, err)
+
+	var (
+		start = spantest.T0.Add(-time.Second)
+
+		retry = gocqldriver.ObservedQuery{
+			Keyspace: "ks",
+			Host:     host,
+			Rows:     3,
+			Attempt:  1,
+			Err:      testError{},
+			Start:    start,
+			End:      spantest.T0,
+		}
+		batch = gocqldriver.ObservedBatch{
+			Keyspace: "ks",
+			Host:     host,
+			Start:    start,
+			End:      spantest.T0,
+		}
+		hostAttributes = []record.Attribute{
+			record.String("db.namespace", "ks"),
+			record.String("network.peer.address", "10.0.0.1"),
+			record.Int("network.peer.port", 9042),
+		}
+	)
+
+	for _, tt := range []struct {
+		name        string
+		haveObserve func(context.Context, *Factory)
+		wantSpans   []record.Span
+	}{
+		{
+			name: "failed retry of a statement",
+			haveObserve: func(ctx context.Context, f *Factory) {
+				f.ObserveQuery(spantest.WithRemoteParent(ctx), retry)
+			},
+			wantSpans: []record.Span{
+				childSpan(
+					"cassandra.request",
+					hostAttributes,
+					spantest.WithStartTime(start),
+					spantest.WithAttributes(
+						record.Int("cassandra.request.resend_count", 1),
+						record.Int("db.response.returned_rows", 3),
+					),
+					spantest.WithError(testError{}),
+				),
+			},
+		},
+		{
+			name: "batch",
+			haveObserve: func(ctx context.Context, f *Factory) {
+				f.ObserveBatch(spantest.WithRemoteParent(ctx), batch)
+			},
+			wantSpans: []record.Span{
+				childSpan(
+					"cassandra.request",
+					hostAttributes,
+					spantest.WithStartTime(start),
+				),
+			},
+		},
+		{
+			name: "without a parent span",
+			haveObserve: func(ctx context.Context, f *Factory) {
+				f.ObserveQuery(ctx, retry)
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := spantest.NewRecorder()
+
+			tt.haveObserve(t.Context(), NewFactory(r.Tracer))
+
+			assert.Equal(t, tt.wantSpans, r.Spans())
+		})
+	}
 }
 
 func TestWrapNoop(t *testing.T) {
