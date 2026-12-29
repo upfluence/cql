@@ -143,7 +143,7 @@ func (csc casScanner) ScanCAS(vs ...any) (bool, error) {
 		vvs,
 		err,
 		time.Since(csc.t0),
-		append(fs, log.Field("applied", ok))...,
+		append(fs, log.Field("applied", ok), log.Field("error", err))...,
 	)
 
 	return ok, err
@@ -218,7 +218,7 @@ func (c *cursor) Close() error {
 		vvs,
 		err,
 		time.Since(c.t0),
-		append(fs, log.Field("scanned", int64(c.scanned)))...,
+		append(fs, log.Field("scanned", int64(c.scanned)), log.Field("error", err))...,
 	)
 
 	return err
