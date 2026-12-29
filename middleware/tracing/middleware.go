@@ -14,6 +14,17 @@
 // middleware. cql.ErrNoRows returned by the scanner of QueryRow is a regular
 // result, not an error, and so is a compare-and-set which is not applied: it
 // is recorded as cql.applied.
+//
+// The requests sent to the nodes show when the Factory is also set as the
+// observer of the queries and the batches of the driver, as
+// cqlutil.WithTracer does:
+//
+//	SELECT                    the statement, as seen by the caller
+//	├── cassandra.request     the first page
+//	└── cassandra.request     the second page, or another attempt
+//
+// They tell apart the time spent in Cassandra from the time spent consuming
+// the rows, and which node was slow.
 package tracing
 
 import (
@@ -87,7 +98,7 @@ func WithoutQueryText() Option {
 
 var _ cql.MiddlewareFactory = (*Factory)(nil)
 
-// Factory wraps the databases to create the spans.
+// Factory wraps the databases and observes the driver to create the spans.
 type Factory struct {
 	tracer tracing.Tracer
 	cfg    config
@@ -227,7 +238,7 @@ func operationName(stmt string) string {
 
 // endSpan records err, if any, on the span and ends it. The span ignores
 // the calls once ended, so endSpan can be called more than once.
-func endSpan(span tracing.Span, err error) {
+func endSpan(span tracing.Span, err error, opts ...tracing.EndOption) {
 	if err != nil && span.IsRecording() {
 		span.RecordError(
 			err,
@@ -238,7 +249,7 @@ func endSpan(span tracing.Span, err error) {
 		span.SetStatus(record.StatusError, err.Error())
 	}
 
-	span.End()
+	span.End(opts...)
 }
 
 // endCAS ends the span of a compare-and-set, whose outcome is only known
