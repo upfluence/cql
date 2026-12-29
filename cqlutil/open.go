@@ -65,6 +65,7 @@ type builder struct {
 
 	cqlOptions  []func(*gocql.ClusterConfig)
 	middlewares []cql.MiddlewareFactory
+	observers   []observer
 }
 
 func (b *builder) clusterConfig() *gocql.ClusterConfig {
@@ -72,6 +73,11 @@ func (b *builder) clusterConfig() *gocql.ClusterConfig {
 
 	for _, opt := range b.cqlOptions {
 		opt(cc)
+	}
+
+	// Added last, for the options not to replace them.
+	for _, o := range b.observers {
+		addObserver(cc, o)
 	}
 
 	return cc
