@@ -2,9 +2,10 @@ package scroller
 
 import (
 	"context"
-	"errors"
 	"maps"
 	"strings"
+
+	"github.com/upfluence/errors"
 
 	"github.com/upfluence/cql"
 	"github.com/upfluence/cql/x/cqlbuilder"
@@ -150,6 +151,15 @@ func (sc *shadowScanner) Scan(vs map[string]any) error {
 	return nil
 }
 
+// closeCursor closes cur and returns err, left as is unless the close fails.
+func closeCursor(cur cqlbuilder.Cursor, err error) error {
+	if cerr := cur.Close(); cerr != nil {
+		return errors.Combine(err, cerr)
+	}
+
+	return err
+}
+
 type Scroller struct {
 	QueryBuilder cqlbuilder.QueryBuilder
 }
@@ -186,7 +196,7 @@ func (s *Scroller) Scroll(ctx context.Context, stmt Statement, scanner func(cqlb
 
 			if err := scanner(&sc); err != nil && !errors.Is(err, ErrSkip) {
 				if terr := stmt.handleError(err); terr != nil {
-					return terr
+					return closeCursor(cur, terr)
 				}
 			}
 

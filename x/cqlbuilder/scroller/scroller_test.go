@@ -7,6 +7,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/upfluence/errors"
+	"github.com/upfluence/errors/errtest"
 
 	"github.com/upfluence/cql"
 	"github.com/upfluence/cql/cqltest"
@@ -267,4 +269,68 @@ func TestScroll(t *testing.T) {
 			})
 		}
 	})
+}
+
+type fakeCursor struct {
+	closeErr error
+	closed   int
+}
+
+func (c *fakeCursor) Scan(...any) bool { return true }
+
+func (c *fakeCursor) Close() error {
+	c.closed++
+
+	return c.closeErr
+}
+
+type fakeDB struct {
+	cql.DB
+
+	cursor *fakeCursor
+}
+
+func (db *fakeDB) Query(context.Context, string, ...any) cql.Cursor {
+	return db.cursor
+}
+
+func TestScrollClosesCursorOnError(t *testing.T) {
+	var (
+		errScan  = errors.New("scan")
+		errClose = errors.New("close")
+	)
+
+	for _, tt := range []struct {
+		name         string
+		haveCloseErr error
+		assertErr    errtest.ErrorAssertion
+	}{
+		{name: "scanner error", assertErr: errtest.ErrorEqual(errScan)},
+		{
+			name:         "scanner and close errors",
+			haveCloseErr: errClose,
+			assertErr: errtest.ErrorAssertionFunc(func(t testing.TB, err error) {
+				require.ErrorIs(t, err, errScan)
+				assert.ErrorIs(t, err, errClose)
+			}),
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var (
+				cur = fakeCursor{closeErr: tt.haveCloseErr}
+				s   = Scroller{
+					QueryBuilder: cqlbuilder.QueryBuilder{DB: &fakeDB{cursor: &cur}},
+				}
+			)
+
+			err := s.Scroll(
+				t.Context(),
+				Statement{Table: table, PrimaryKeys: partitionKey},
+				func(cqlbuilder.Scanner) error { return errScan },
+			)
+
+			tt.assertErr.Assert(t, err)
+			assert.Equal(t, 1, cur.closed)
+		})
+	}
 }
